@@ -1,0 +1,27 @@
+# mastodon-thread configuration
+#
+# Copy to ~/.config/mastodon-thread.conf and tighten the permissions so the
+# token stays private:
+#
+#     cp mastodon-thread.conf.example ~/.config/mastodon-thread.conf
+#     chmod 600 ~/.config/mastodon-thread.conf
+#
+# Every value can also be supplied via a flag (--instance/--token) or an
+# environment variable (MASTODON_INSTANCE/MASTODON_ACCESS_TOKEN), which take
+# precedence over this file.
+
+[default]
+# Instance used when neither --instance nor $MASTODON_INSTANCE is given.
+instance = mastodon.social
+
+# Optional fallback token used for any instance without its own section below.
+# access_token = your-default-token
+
+# Per-instance tokens. The section name is the instance host. mastodon-thread
+# looks up the token for the resolved instance here first, then falls back to
+# [default] access_token.
+[mastodon.social]
+access_token = paste-your-mastodon.social-token-here
+
+# [fosstodon.org]
+# access_token = paste-your-fosstodon.org-token-here

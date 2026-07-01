@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""mastodon-thread: publish a block of text as a single numbered Mastodon thread.
+
+Reads text from a file (or stdin), splits it to fit the target instance's
+per-post character limit (auto-discovered from the instance), numbers each
+post "[n/m]", and publishes them as a chained reply thread under your account.
+
+Works with any Mastodon instance. Dry-run is the default; pass --execute to
+actually post.
+
+No third-party dependencies -- standard library only.
+"""
+
+import argparse
+import configparser
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+VERSION = "1.0.0"
+DEFAULT_INSTANCE = "mastodon.social"
+DEFAULT_LIMIT = 500
+DEFAULT_CHARS_PER_URL = 23
+USER_AGENT = f"mastodon-thread/{VERSION}"
+
+VISIBILITIES = ["public", "unlisted", "private", "direct"]
+NUMBER_FORMATS = ["prefix-bracket", "suffix-paren", "suffix-bare", "emoji-prefix"]
+
+
+# ── Colors / messaging (self-contained; mirrors the vfs-tools style) ────
+
+class C:
+    """ANSI color codes, disabled when not a tty."""
+    BOLD = RESET = RED = GREEN = YELLOW = BLUE = DIM = ""
+
+    @classmethod
+    def init(cls):
+        if sys.stdout.isatty():
+            cls.BOLD = "\033[1m"
+            cls.RESET = "\033[0m"
+            cls.RED = "\033[31m"
+            cls.GREEN = "\033[32m"
+            cls.YELLOW = "\033[33m"
+            cls.BLUE = "\033[34m"
+            cls.DIM = "\033[2m"
+
+
+def info(msg):
+    print(f"{C.BOLD}{msg}{C.RESET}")
+
+def ok(msg):
+    print(f"  {C.GREEN}ok{C.RESET}   {msg}")
+
+def warn(msg):
+    print(f"  {C.YELLOW}warn{C.RESET} {msg}")
+
+def err(msg):
+    print(f"  {C.RED}err{C.RESET}  {msg}")
+
+def die(msg):
+    print(f"{C.RED}fatal:{C.RESET} {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+# ── Character counting (match how Mastodon counts) ──────────────────────
+
+URL_RE = re.compile(r"https?://\S+")
+# A remote mention "@user@domain" is counted by Mastodon as just "@user".
+MENTION_RE = re.compile(r"@(\w+)@[\w.-]+")
+
+
+def weighted_len(text, chars_per_url=DEFAULT_CHARS_PER_URL):
+    """Length as Mastodon counts it: URLs cost a fixed width regardless of
+    their real length, and the domain part of a remote mention is free."""
+    t = URL_RE.sub("\x00" * chars_per_url, text)
+    t = MENTION_RE.sub(r"@\1", t)
+    return len(t)
+
+
+def has_oversized_token(text, eff_limit, cpu):
+    """True if some single whitespace-delimited token can't fit a post on its
+    own and will therefore have to be hard-split mid-token."""
+    return any(weighted_len(w, cpu) > eff_limit for w in text.split())
+
+
+# ── Splitting (auto only; never breaks a word unless a token is too big) ─
+
+def _pack(units, joiner, eff_limit, cpu, finer):
+    """Greedily combine `units` (joined by `joiner`) into chunks whose
+    weighted length is <= eff_limit. A unit too large on its own is handed to
+    `finer(unit)`, which returns a list of already-fitting pieces."""
+    chunks = []
+    cur = ""
+    for u in units:
+        if not u:
+            continue
+        cand = u if not cur else cur + joiner + u
+        if weighted_len(cand, cpu) <= eff_limit:
+            cur = cand
+            continue
+        if cur:
+            chunks.append(cur)
+            cur = ""
+        if weighted_len(u, cpu) <= eff_limit:
+            cur = u
+        else:
+            pieces = finer(u)
+            chunks.extend(pieces[:-1])
+            cur = pieces[-1]
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def split_hard(token, eff_limit, cpu):
+    """Last resort: break a single oversized token at character boundaries."""
+    pieces, cur = [], ""
+    for ch in token:
+        if weighted_len(cur + ch, cpu) <= eff_limit:
+            cur += ch
+        else:
+            if cur:
+                pieces.append(cur)
+            cur = ch
+    if cur:
+        pieces.append(cur)
+    return pieces or [token]
+
+
+def split_words(sentence, eff_limit, cpu):
+    return _pack(sentence.split(), " ", eff_limit, cpu,
+                 finer=lambda w: split_hard(w, eff_limit, cpu))
+
+
+def split_sentences(paragraph, eff_limit, cpu):
+    sentences = re.split(r"(?<=[.!?])\s+", paragraph.strip())
+    return _pack(sentences, " ", eff_limit, cpu,
+                 finer=lambda s: split_words(s, eff_limit, cpu))
+
+
+def greedy_split(text, eff_limit, cpu):
+    """Split text into chunks each <= eff_limit, preferring paragraph, then
+    sentence, then word boundaries, and only ever breaking inside a word when
+    a single token is itself larger than a whole post."""
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    return _pack(paras, "\n\n", eff_limit, cpu,
+                 finer=lambda p: split_sentences(p, eff_limit, cpu))
+
+
+# ── Numbering ───────────────────────────────────────────────────────────
+
+def number_affix(fmt, n, m):
+    """Return (prefix, suffix) for post n of m in the given format."""
+    if fmt == "prefix-bracket":
+        return (f"[{n}/{m}] ", "")
+    if fmt == "suffix-paren":
+        return ("", f" ({n}/{m})")
+    if fmt == "suffix-bare":
+        return ("", f" {n}/{m}")
+    if fmt == "emoji-prefix":
+        return (f"\U0001f9f5 {n}/{m} ", "")
+    return ("", "")
+
+
+def reserve_for_digits(fmt, digits):
+    """Worst-case width of the numbering affix when the total count has
+    `digits` digits (n and m both up to that width)."""
+    if fmt in ("prefix-bracket", "suffix-paren"):
+        return 2 * digits + 4          # "[n/m] "  or  " (n/m)"
+    if fmt == "suffix-bare":
+        return 2 * digits + 2          # " n/m"
+    if fmt == "emoji-prefix":
+        return 2 * digits + 5          # "<emoji> n/m " (+1 safety for emoji width)
+    return 0
+
+
+def split_text(text, limit, cpu, fmt):
+    """Split text into numbered posts, each within `limit` weighted chars.
+
+    Numbering is suppressed if the whole text fits one post. The affix width
+    depends on the post count, which depends on the width -- resolved with a
+    short fixed-point loop over the digit count."""
+    text = text.strip()
+    if not text:
+        return []
+    if weighted_len(text, cpu) <= limit:
+        return [text]
+
+    digits = 1
+    for _ in range(8):  # converges in 1-2 steps; capped for safety
+        reserve = reserve_for_digits(fmt, digits)
+        eff = limit - reserve
+        if eff < 1:
+            die(f"per-post limit {limit} is too small for the numbering format")
+        bodies = greedy_split(text, eff, cpu)
+        m = len(bodies)
+        if len(str(m)) == digits:
+            break
+        digits = len(str(m))
+
+    m = len(bodies)
+    posts = []
+    for i, body in enumerate(bodies, start=1):
+        pre, suf = number_affix(fmt, i, m)
+        posts.append(pre + body + suf)
+    return posts
+
+
+# ── Config / auth resolution ────────────────────────────────────────────
+
+def config_paths():
+    paths = []
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        paths.append(os.path.join(xdg, "mastodon-thread.conf"))
+    paths.append(os.path.expanduser("~/.config/mastodon-thread.conf"))
+    return paths
+
+
+def load_config():
+    cp = configparser.ConfigParser()
+    for path in config_paths():
+        if os.path.isfile(path):
+            if os.stat(path).st_mode & 0o077:
+                warn(f"{path} is group/world-readable; run: chmod 600 {path}")
+            cp.read(path)
+            return cp, path
+    return cp, None
+
+
+def normalize_host(host):
+    host = re.sub(r"^https?://", "", host.strip())
+    return host.rstrip("/")
+
+
+def resolve_instance(args, cp):
+    if args.instance:
+        return normalize_host(args.instance)
+    if os.environ.get("MASTODON_INSTANCE"):
+        return normalize_host(os.environ["MASTODON_INSTANCE"])
+    if cp.has_option("default", "instance"):
+        return normalize_host(cp.get("default", "instance"))
+    return DEFAULT_INSTANCE
+
+
+def resolve_token(args, cp, instance):
+    if args.token:
+        return args.token
+    if os.environ.get("MASTODON_ACCESS_TOKEN"):
+        return os.environ["MASTODON_ACCESS_TOKEN"]
+    if cp.has_option(instance, "access_token"):
+        return cp.get(instance, "access_token")
+    if cp.has_option("default", "access_token"):
+        return cp.get("default", "access_token")
+    return None
+
+
+# ── HTTP (stdlib urllib) ────────────────────────────────────────────────
+
+def http_get_json(url, token=None, timeout=15):
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("User-Agent", USER_AGENT)
+    req.add_header("Accept", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def http_post_status(instance, token, params, idempotency_key, timeout=30):
+    url = f"https://{instance}/api/v1/statuses"
+    data = urllib.parse.urlencode(params).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("User-Agent", USER_AGENT)
+    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    req.add_header("Idempotency-Key", idempotency_key)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def discover_limits(instance, override_limit, verbose=False):
+    """Return (max_characters, characters_reserved_per_url) for the instance.
+
+    An explicit --limit skips the network entirely (offline override)."""
+    if override_limit:
+        return int(override_limit), DEFAULT_CHARS_PER_URL
+    for ver in ("v2", "v1"):
+        url = f"https://{instance}/api/{ver}/instance"
+        try:
+            data = http_get_json(url)
+            conf = data.get("configuration", {}).get("statuses", {})
+            maxc = conf.get("max_characters")
+            cpu = int(conf.get("characters_reserved_per_url", DEFAULT_CHARS_PER_URL))
+            if maxc:
+                return int(override_limit or maxc), cpu
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError,
+                ValueError, KeyError) as e:
+            if verbose:
+                warn(f"{url}: {e}")
+    warn(f"could not query {instance}; assuming limit "
+         f"{override_limit or DEFAULT_LIMIT}, {DEFAULT_CHARS_PER_URL} chars/URL")
+    return int(override_limit or DEFAULT_LIMIT), DEFAULT_CHARS_PER_URL
+
+
+def verify_account(instance, token):
+    try:
+        data = http_get_json(
+            f"https://{instance}/api/v1/accounts/verify_credentials", token=token)
+        return data.get("acct") or data.get("username")
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def idempotency_key(instance, visibility, language, index, full_text, nonce=""):
+    payload = "\x1e".join(
+        [instance, visibility, language or "", str(index), full_text, nonce])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+# ── I/O helpers ─────────────────────────────────────────────────────────
+
+def read_input(path):
+    if path is None or path == "-":
+        return sys.stdin.read()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError as e:
+        die(f"cannot read {path}: {e}")
+
+
+def print_summary(instance, limit, cpu, root_vis, reply_vis, posts, full_text, fmt):
+    info("\nmastodon-thread")
+    print(f"  instance   {instance}")
+    print(f"  limit      {limit} chars/post (URLs count as {cpu})")
+    if root_vis == reply_vis:
+        print(f"  visibility {root_vis}")
+    else:
+        print(f"  visibility {root_vis} (root) / {reply_vis} (replies)")
+    print(f"  numbering  {'off' if fmt is None else fmt}")
+    print(f"  posts      {len(posts)}")
+
+    m = len(posts)
+    for i, p in enumerate(posts, start=1):
+        n = weighted_len(p, cpu)
+        color = C.YELLOW if n > limit - 10 else C.DIM
+        print(f"\n{C.BLUE}── [{i}/{m}]{C.RESET} {color}{n}/{limit}{C.RESET}")
+        print(p)
+        if n > limit:
+            warn(f"post {i} exceeds the limit by {n - limit} chars")
+
+    digits = len(str(m))
+    eff = limit - (reserve_for_digits(fmt, digits) if (fmt and m > 1) else 0)
+    if has_oversized_token(full_text, eff, cpu):
+        warn("a very long unbreakable token was hard-split across posts")
+
+
+def report_partial(posted):
+    if not posted:
+        return
+    warn("already posted (thread left incomplete):")
+    for u in posted:
+        print(f"      {u}")
+    warn("re-running the same input within ~1h will not duplicate these "
+         "(idempotency); use --force-new to start a fresh thread.")
+
+
+# ── CLI ─────────────────────────────────────────────────────────────────
+
+EPILOG = """\
+examples:
+  mastodon-thread post.txt                 # preview the thread (dry-run)
+  mastodon-thread --execute post.txt       # publish it
+  cat notes.md | mastodon-thread -e -y -    # pipe stdin, no confirmation
+  mastodon-thread --instance fosstodon.org --execute post.txt
+  mastodon-thread --visibility unlisted --no-number -e post.txt
+
+setup:
+  Create a token on your instance: Preferences -> Development -> New application,
+  enable scope 'write:statuses' (and optionally 'read:accounts'), then copy
+  "Your access token". Provide it via MASTODON_ACCESS_TOKEN, --token, or
+  ~/.config/mastodon-thread.conf (see mastodon-thread.conf.example).
+"""
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        prog="mastodon-thread",
+        description="Publish text as a single numbered Mastodon thread.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=EPILOG)
+    p.add_argument("file", nargs="?",
+                   help="text file to post; '-' or omitted reads stdin")
+    p.add_argument("-e", "--execute", action="store_true",
+                   help="actually post (default: dry-run preview only)")
+    p.add_argument("-y", "--yes", action="store_true",
+                   help="skip the confirmation prompt when executing")
+    p.add_argument("--instance",
+                   help="instance host (default: config/env or mastodon.social)")
+    p.add_argument("--token", help="access token (overrides env/config)")
+    p.add_argument("--visibility", choices=VISIBILITIES, default="public",
+                   help="post visibility (default: public)")
+    p.add_argument("--reply-visibility", dest="reply_visibility",
+                   choices=VISIBILITIES, default=None,
+                   help="visibility for replies (default: same as --visibility)")
+    p.add_argument("--language", help="ISO 639-1 language code (optional)")
+    p.add_argument("--no-number", dest="no_number", action="store_true",
+                   help="disable the [n/m] numbering")
+    p.add_argument("--number-format", dest="number_format",
+                   choices=NUMBER_FORMATS, default="prefix-bracket",
+                   help="numbering style (default: prefix-bracket)")
+    p.add_argument("--limit", type=int,
+                   help="override the per-post character limit")
+    p.add_argument("--delay", type=float, default=0.0,
+                   help="seconds to wait between posts (default: 0)")
+    p.add_argument("--force-new", dest="force_new", action="store_true",
+                   help="repost even identical text within the idempotency window")
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--version", action="version",
+                   version=f"mastodon-thread {VERSION}")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    C.init()
+    args = parse_args(argv)
+    fmt = None if args.no_number else args.number_format
+
+    text = read_input(args.file)
+    if not text.strip():
+        die("no input text (file empty or nothing on stdin)")
+
+    cp, _ = load_config()
+    instance = resolve_instance(args, cp)
+    limit, cpu = discover_limits(instance, args.limit, args.verbose)
+
+    posts = split_text(text, limit, cpu, fmt)
+    if not posts:
+        die("nothing to post after splitting")
+    for i, p in enumerate(posts, start=1):
+        if weighted_len(p, cpu) > limit:
+            warn(f"post {i} is {weighted_len(p, cpu)} chars, over the "
+                 f"{limit} limit; the server may reject it")
+
+    root_vis = args.visibility
+    reply_vis = args.reply_visibility or args.visibility
+    print_summary(instance, limit, cpu, root_vis, reply_vis, posts, text, fmt)
+
+    if not args.execute:
+        print(f"\n{C.DIM}Dry run -- nothing posted. "
+              f"Re-run with --execute to publish.{C.RESET}")
+        return 0
+
+    token = resolve_token(args, cp, instance)
+    if not token:
+        die("no access token found. Set MASTODON_ACCESS_TOKEN, pass --token, or "
+            "add it to ~/.config/mastodon-thread.conf (see the README for how to "
+            "create one).")
+
+    acct = verify_account(instance, token)
+    who = f" as @{acct}" if acct else ""
+    if not args.yes:
+        try:
+            answer = input(f"\nPost {len(posts)} status(es) to {instance}{who}? [y/N] ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            die("aborted")
+
+    nonce = str(time.time()) if args.force_new else ""
+    in_reply_to = None
+    posted = []
+    for i, body in enumerate(posts, start=1):
+        vis = root_vis if i == 1 else reply_vis
+        params = {"status": body, "visibility": vis}
+        if args.language:
+            params["language"] = args.language
+        if in_reply_to:
+            params["in_reply_to_id"] = in_reply_to
+        key = idempotency_key(instance, vis, args.language, i, text, nonce)
+        try:
+            resp = http_post_status(instance, token, params, key)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")
+            err(f"[{i}/{len(posts)}] HTTP {e.code} {e.reason}: {detail}")
+            report_partial(posted)
+            die("thread incomplete")
+        except (urllib.error.URLError, OSError) as e:
+            err(f"[{i}/{len(posts)}] network error: {e}")
+            report_partial(posted)
+            die("thread incomplete")
+        in_reply_to = resp.get("id")
+        url = resp.get("url") or resp.get("uri") or f"(id {in_reply_to})"
+        posted.append(url)
+        ok(f"[{i}/{len(posts)}] {url}")
+        if args.delay and i < len(posts):
+            time.sleep(args.delay)
+
+    info(f"\n{C.GREEN}Thread posted:{C.RESET} {posted[0]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
