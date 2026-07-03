@@ -494,6 +494,66 @@ def idempotency_key(instance, visibility, language, index, body, nonce=""):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+# ── Run journal (resume support) ────────────────────────────────────────
+#
+# Every --execute run records its exact bodies and each posted status id in a
+# small JSON journal. --resume continues the newest incomplete journal for
+# the same (instance, visibility, language, input text) -- no dependence on
+# the server-side idempotency window, so a thread can be continued hours or
+# days later, including runs started with --force-new.
+
+def state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    d = os.path.join(base, "mastodon-thread")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def input_key(instance, root_vis, reply_vis, language, text):
+    payload = "\x1e".join([instance, root_vis, reply_vis, language or "", text])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def journal_path(sdir, ikey, nonce):
+    tag = hashlib.sha256(nonce.encode("utf-8")).hexdigest()[:8]
+    return os.path.join(sdir, f"{ikey[:16]}-{tag}.json")
+
+
+def journal_write(path, st):
+    # Atomic and private: the journal contains the full post bodies.
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def journal_scan(sdir, ikey):
+    """All journals for this input, oldest first, as (path, state) pairs."""
+    out = []
+    try:
+        names = os.listdir(sdir)
+    except OSError:
+        return out
+    for n in names:
+        if not (n.startswith(ikey[:16] + "-") and n.endswith(".json")):
+            continue
+        path = os.path.join(sdir, n)
+        try:
+            with open(path, encoding="utf-8") as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if st.get("input_key") == ikey:
+            out.append((path, st))
+    out.sort(key=lambda ps: ps[1].get("created", 0))
+    return out
+
+
+def _ts(t):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+
+
 # ── I/O helpers ─────────────────────────────────────────────────────────
 
 def read_input(path):
@@ -541,8 +601,7 @@ def report_partial(posted):
     warn("already posted (thread left incomplete):")
     for u in posted:
         print(f"      {u}")
-    warn("re-running the same input within ~1h will not duplicate these "
-         "(idempotency); use --force-new to start a fresh thread.")
+    warn("re-run with --resume to continue this thread where it stopped.")
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────
@@ -604,12 +663,20 @@ def parse_args(argv=None):
                         "URLs or mentions (default: %(default)s)")
     p.add_argument("--delay", type=float, default=0.0,
                    help="seconds to wait between posts (default: 0)")
+    p.add_argument("--resume", action="store_true",
+                   help="continue the newest incomplete thread for this input")
     p.add_argument("--force-new", dest="force_new", action="store_true",
-                   help="repost even identical text within the idempotency window")
+                   help="post again even if an identical thread was already "
+                        "posted or left incomplete")
     p.add_argument("-v", "--verbose", action="store_true")
     p.add_argument("--version", action="version",
                    version=f"mastodon-thread {VERSION}")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.resume and args.force_new:
+        p.error("--resume and --force-new are mutually exclusive")
+    if args.resume and not args.execute:
+        p.error("--resume requires --execute")
+    return args
 
 
 def main(argv=None):
@@ -634,6 +701,40 @@ def main(argv=None):
 
     root_vis = args.visibility
     reply_vis = args.reply_visibility or args.visibility
+
+    st = jpath = None
+    nonce = ""
+    if args.execute:
+        sdir = state_dir()
+        ikey = input_key(instance, root_vis, reply_vis, args.language, text)
+        journals = journal_scan(sdir, ikey)
+        incomplete = [(p, s) for p, s in journals if not s.get("completed")]
+        if args.resume:
+            if not incomplete:
+                die("nothing to resume: no incomplete thread matches this "
+                    "input, instance, and visibility")
+            jpath, st = incomplete[-1]
+            posts = st["posts"]
+            nonce = st.get("nonce", "")
+            info(f"resuming thread started {_ts(st['created'])}: "
+                 f"{len(st['posted'])}/{len(posts)} posts already up")
+        elif not args.force_new:
+            if incomplete:
+                _, s = incomplete[-1]
+                die(f"an incomplete thread for this input exists "
+                    f"({len(s['posted'])}/{len(s['posts'])} posted, started "
+                    f"{_ts(s['created'])}); re-run with --resume to continue "
+                    f"it, or --force-new to start over")
+            recent = [(p, s) for p, s in journals
+                      if s.get("completed") and time.time() - s["completed"] < 86400]
+            if recent:
+                _, s = recent[-1]
+                first = s["posted"].get("1", {}).get("url", "?")
+                die(f"this exact thread was already posted {_ts(s['completed'])} "
+                    f"({first}); use --force-new to post it again")
+        if st is None and args.force_new:
+            nonce = str(time.time())
+
     print_summary(instance, limit, cpu, root_vis, reply_vis, posts, text,
                   fmt, args.margin)
 
@@ -648,54 +749,80 @@ def main(argv=None):
             "add it to ~/.config/mastodon-thread.conf (see the README for how to "
             "create one).")
 
+    remaining = len(posts) - (len(st["posted"]) if st else 0)
     acct = verify_account(instance, token)
     who = f" as @{acct}" if acct else ""
     if not args.yes:
         try:
-            answer = input(f"\nPost {len(posts)} status(es) to {instance}{who}? [y/N] ")
+            answer = input(f"\nPost {remaining} status(es) to {instance}{who}? [y/N] ")
         except EOFError:
             answer = ""
         if answer.strip().lower() not in ("y", "yes"):
             die("aborted")
 
-    nonce = str(time.time()) if args.force_new else ""
-    in_reply_to = None
-    posted = []
-    for i, body in enumerate(posts, start=1):
-        vis = root_vis if i == 1 else reply_vis
-        params = {"status": body, "visibility": vis}
-        if args.language:
-            params["language"] = args.language
-        if in_reply_to:
-            params["in_reply_to_id"] = in_reply_to
-        key = idempotency_key(instance, vis, args.language, i, body, nonce)
-        try:
-            resp = post_status(instance, token, params, key)
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")
-            err(f"[{i}/{len(posts)}] HTTP {e.code} {e.reason}: {detail}")
-            if e.code in HTTP_HINTS:
-                warn(HTTP_HINTS[e.code].format(margin=args.margin + 7))
-            report_partial(posted)
-            die("thread incomplete")
-        except (urllib.error.URLError, OSError) as e:
-            err(f"[{i}/{len(posts)}] network error: {e}")
-            report_partial(posted)
-            die("thread incomplete")
-        except BadResponse as e:
-            err(f"[{i}/{len(posts)}] {e}")
-            report_partial(posted)
-            die("thread incomplete")
-        in_reply_to = str(resp["id"])
-        url = resp.get("url") or resp.get("uri") or f"(id {in_reply_to})"
-        posted.append(url)
-        ok(f"[{i}/{len(posts)}] {url}")
-        if args.delay and i < len(posts):
-            time.sleep(args.delay)
+    if st is None:
+        st = {"version": 1, "input_key": ikey, "created": time.time(),
+              "instance": instance, "visibility": root_vis,
+              "reply_visibility": reply_vis, "language": args.language,
+              "nonce": nonce, "posts": posts, "posted": {}}
+        jpath = journal_path(sdir, ikey, nonce)
+    journal_write(jpath, st)
 
-    info(f"\n{C.GREEN}Thread posted:{C.RESET} {posted[0]}")
+    jposted = st["posted"]
+    posted_urls = [jposted[k]["url"] for k in sorted(jposted, key=int)]
+    in_reply_to = jposted[str(max(map(int, jposted)))]["id"] if jposted else None
+    m = len(posts)
+    try:
+        for i, body in enumerate(posts, start=1):
+            if str(i) in jposted:
+                in_reply_to = jposted[str(i)]["id"]
+                continue
+            vis = root_vis if i == 1 else reply_vis
+            params = {"status": body, "visibility": vis}
+            if args.language:
+                params["language"] = args.language
+            if in_reply_to:
+                params["in_reply_to_id"] = in_reply_to
+            key = idempotency_key(instance, vis, args.language, i, body, nonce)
+            try:
+                resp = post_status(instance, token, params, key)
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "replace")
+                err(f"[{i}/{m}] HTTP {e.code} {e.reason}: {detail}")
+                if e.code in HTTP_HINTS:
+                    warn(HTTP_HINTS[e.code].format(margin=args.margin + 7))
+                report_partial(posted_urls)
+                die("thread incomplete")
+            except (urllib.error.URLError, OSError) as e:
+                err(f"[{i}/{m}] network error: {e}")
+                report_partial(posted_urls)
+                die("thread incomplete")
+            except BadResponse as e:
+                err(f"[{i}/{m}] {e}")
+                report_partial(posted_urls)
+                die("thread incomplete")
+            in_reply_to = str(resp["id"])
+            url = resp.get("url") or resp.get("uri") or f"(id {in_reply_to})"
+            jposted[str(i)] = {"id": in_reply_to, "url": url}
+            journal_write(jpath, st)
+            posted_urls.append(url)
+            ok(f"[{i}/{m}] {url}")
+            if args.delay > 0 and i < m:
+                time.sleep(args.delay)
+    except KeyboardInterrupt:
+        print()
+        report_partial(posted_urls)
+        die("interrupted")
+
+    st["completed"] = time.time()
+    journal_write(jpath, st)
+    info(f"\n{C.GREEN}Thread posted:{C.RESET} {jposted['1']['url']}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)
