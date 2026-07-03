@@ -282,7 +282,11 @@ def split_text(text, limit, cpu, fmt, margin=DEFAULT_MARGIN):
             break
         digits = len(str(m))
 
-    m = len(bodies)
+    if m == 1:
+        # Paragraph normalization shrank the text below the limit after all;
+        # a single post is never numbered.
+        return [bodies[0]]
+
     posts = []
     for i, body in enumerate(bodies, start=1):
         pre, suf = number_affix(fmt, i, m)
