@@ -10,6 +10,11 @@ counts (URLs cost a fixed width, remote-mention domains are free) but is
 tuned to never count *less* than the server, and a small safety margin
 (--margin) absorbs any residual drift when URLs or mentions are present.
 
+Hard-wrapped drafts (fill-column editors: fmt, gq, M-q) are detected and
+reflowed so soft line breaks don't leak into posts, while lists, quotes,
+code blocks and deliberate short lines survive; --unfill / --no-unfill
+override the auto-detection.
+
 Every run that posts keeps a journal under $XDG_STATE_HOME/mastodon-thread,
 so an interrupted thread can be continued exactly where it stopped with
 --resume -- independent of the server's ~1h Idempotency-Key window, which is

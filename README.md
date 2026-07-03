@@ -19,6 +19,12 @@ Python 3, standard library only — no dependencies.
   the domain of a remote `@user@host` mention is free, mirroring Mastodon's own
   rules — tuned to never count *less* than the server, with a small safety
   margin (`--margin`, default 3) whenever URLs or mentions are present.
+- **Reflows hard-wrapped drafts.** Input filled at a column (`fmt`/`gq`/`M-q`
+  style, e.g. 72-column commit-message prose) is detected and unfilled
+  automatically: a line joins the next exactly when the break was forced by
+  the fill column, so lists, quotes, code blocks, and deliberate short lines
+  (sign-offs, poetry) survive untouched. `--unfill` / `--no-unfill` override
+  the detection, and the dry-run summary says what happened.
 - **Dry-run by default.** You always see the exact split thread first; nothing is
   posted until you pass `--execute`.
 - **Resumable.** Every run keeps a journal under
@@ -111,6 +117,8 @@ Input must be UTF-8 (file or stdin).
 | `--language LANG` | ISO 639-1 code (optional). |
 | `--no-number` | Disable the `[n/m]` numbering. |
 | `--number-format F` | `prefix-bracket` (default), `suffix-paren`, `suffix-bare`, `emoji-prefix`. |
+| `--unfill` | Reflow hard-wrapped input even when auto-detection is unsure. |
+| `--no-unfill` | Keep the input's line breaks exactly as written. |
 | `--limit N` | Override the per-post character limit (skips discovery). |
 | `--margin N` | Safety chars reserved per post against server-side count drift; only applied when the text contains URLs or mentions (default: 3). |
 | `--delay S` | Seconds to wait between posts. |
@@ -119,15 +127,15 @@ Input must be UTF-8 (file or stdin).
 
 ## How splitting works
 
-The text is packed greedily into as few posts as possible while keeping each
-one (including its `[n/m]` counter and the safety margin) within the limit. It
-prefers to break on blank lines, then sentence ends, then spaces; a single
-token longer than a post's usable space is hard-split as a last resort with a
-warning, without ever cutting a grapheme cluster (ZWJ emoji, combining
-accents, flags). The counter width is accounted for up front, so a thread that
-grows past 9 posts (two-digit counters) still fits. Note that when a long
-paragraph has to be re-flowed at sentence level, single newlines between its
-sentences become spaces.
+Hard-wrapped input is reflowed first (see above), so any newline that remains
+is intentional. The text is then packed greedily into as few posts as possible
+while keeping each one (including its `[n/m]` counter and the safety margin)
+within the limit. It prefers to break on blank lines, then on kept line breaks
+(a bullet list splits between items, never mid-item), then sentence ends, then
+spaces; a single token longer than a post's usable space is hard-split as a
+last resort with a warning, without ever cutting a grapheme cluster (ZWJ
+emoji, combining accents, flags). The counter width is accounted for up front,
+so a thread that grows past 9 posts (two-digit counters) still fits.
 
 ## Notes
 
