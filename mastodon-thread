@@ -306,19 +306,29 @@ def config_paths():
 
 
 def load_config():
-    cp = configparser.ConfigParser()
+    # No interpolation: this file holds tokens, and a literal '%' in a value
+    # must not be parsed as an interpolation directive.
+    cp = configparser.ConfigParser(interpolation=None)
     for path in config_paths():
-        if os.path.isfile(path):
+        if not os.path.isfile(path):
+            continue
+        try:
             if os.stat(path).st_mode & 0o077:
-                warn(f"{path} is group/world-readable; run: chmod 600 {path}")
+                warn(f"{path} is accessible by group/others; run: chmod 600 {path}")
             cp.read(path)
-            return cp, path
+        except configparser.Error as e:
+            die(f"cannot parse {path}: {e}")
+        except OSError as e:
+            die(f"cannot read {path}: {e}")
+        return cp, path
     return cp, None
 
 
 def normalize_host(host):
-    host = re.sub(r"^https?://", "", host.strip())
-    return host.rstrip("/")
+    # Hostnames are case-insensitive; lowercase so config section lookup and
+    # journal identity don't depend on how the host was spelled.
+    host = re.sub(r"^https?://", "", host.strip(), flags=re.IGNORECASE)
+    return host.rstrip("/").lower()
 
 
 def resolve_instance(args, cp):

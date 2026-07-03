@@ -17,8 +17,9 @@ instance = mastodon.social
 # Optional fallback token used for any instance without its own section below.
 # access_token = your-default-token
 
-# Per-instance tokens. The section name is the instance host. mastodon-thread
-# looks up the token for the resolved instance here first, then falls back to
+# Per-instance tokens. The section name is the instance host, written in
+# lowercase (hosts are compared case-insensitively). mastodon-thread looks up
+# the token for the resolved instance here first, then falls back to
 # [default] access_token.
 [mastodon.social]
 access_token = paste-your-mastodon.social-token-here
