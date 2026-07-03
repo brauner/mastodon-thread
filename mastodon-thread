@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEFAULT_INSTANCE = "mastodon.social"
 DEFAULT_LIMIT = 500
 DEFAULT_CHARS_PER_URL = 23
