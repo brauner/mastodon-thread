@@ -12,13 +12,21 @@ Python 3, standard library only — no dependencies.
 - **Any instance.** The per-post limit is auto-discovered from the instance
   (`GET /api/v2/instance`), so it adapts to servers with 500, 5000, … char caps.
 - **Never splits mid-word.** Text is broken on paragraph → sentence → word
-  boundaries; only a single token larger than a whole post is hard-split.
-- **Correct counting.** URLs count as a fixed width (23 by default) and the
-  domain of a remote `@user@host` mention is free, matching Mastodon's own count.
+  boundaries; only a single token larger than a post's usable space (the limit
+  minus the numbering counter) is hard-split, and never inside an emoji/accent
+  grapheme cluster.
+- **Conservative counting.** URLs count as a fixed width (23 by default) and
+  the domain of a remote `@user@host` mention is free, mirroring Mastodon's own
+  rules — tuned to never count *less* than the server, with a small safety
+  margin (`--margin`, default 3) whenever URLs or mentions are present.
 - **Dry-run by default.** You always see the exact split thread first; nothing is
   posted until you pass `--execute`.
-- **Safe retries.** Each post carries an `Idempotency-Key`, so re-running a
-  failed thread within ~1h will not create duplicates.
+- **Resumable.** Every run keeps a journal under
+  `$XDG_STATE_HOME/mastodon-thread/`; if a thread fails partway (network, rate
+  limit, Ctrl-C), `--execute --resume` continues it exactly where it stopped —
+  hours or days later. Each post also carries an `Idempotency-Key` as a second
+  line of defense, and rate limits (HTTP 429) are retried automatically per
+  `Retry-After`.
 
 ## Setup
 
@@ -74,8 +82,12 @@ mastodon-thread post.txt
 # Actually publish it
 mastodon-thread --execute post.txt
 
-# Pipe text in, target a specific instance, skip the confirmation
-cat notes.md | mastodon-thread --instance fosstodon.org --execute --yes -
+# Pipe text in and target a specific instance (the confirmation prompt
+# comes from the terminal, so piping still works without --yes)
+cat notes.md | mastodon-thread --instance fosstodon.org --execute -
+
+# Continue a thread that failed partway
+mastodon-thread --execute --resume post.txt
 
 # Unlisted thread, no numbering
 mastodon-thread --visibility unlisted --no-number --execute post.txt
@@ -83,6 +95,8 @@ mastodon-thread --visibility unlisted --no-number --execute post.txt
 # Exercise splitting offline with a tiny limit
 mastodon-thread --limit 80 post.txt
 ```
+
+Input must be UTF-8 (file or stdin).
 
 ### Options
 
@@ -97,26 +111,40 @@ mastodon-thread --limit 80 post.txt
 | `--language LANG` | ISO 639-1 code (optional). |
 | `--no-number` | Disable the `[n/m]` numbering. |
 | `--number-format F` | `prefix-bracket` (default), `suffix-paren`, `suffix-bare`, `emoji-prefix`. |
-| `--limit N` | Override the per-post character limit. |
+| `--limit N` | Override the per-post character limit (skips discovery). |
+| `--margin N` | Safety chars reserved per post against server-side count drift; only applied when the text contains URLs or mentions (default: 3). |
 | `--delay S` | Seconds to wait between posts. |
-| `--force-new` | Repost even identical text within the idempotency window. |
+| `--resume` | Continue the newest incomplete thread for this same input. |
+| `--force-new` | Post again even if an identical thread was already posted or left incomplete. |
 
 ## How splitting works
 
 The text is packed greedily into as few posts as possible while keeping each
-one (including its `[n/m]` counter) within the limit. It prefers to break on
-blank lines, then sentence ends, then spaces; a single token longer than a whole
-post (a giant URL-free string) is hard-split as a last resort with a warning.
-The counter width is accounted for up front, so a thread that grows past 9 posts
-(two-digit counters) still fits.
+one (including its `[n/m]` counter and the safety margin) within the limit. It
+prefers to break on blank lines, then sentence ends, then spaces; a single
+token longer than a post's usable space is hard-split as a last resort with a
+warning, without ever cutting a grapheme cluster (ZWJ emoji, combining
+accents, flags). The counter width is accounted for up front, so a thread that
+grows past 9 posts (two-digit counters) still fits. Note that when a long
+paragraph has to be re-flowed at sentence level, single newlines between its
+sentences become spaces.
 
 ## Notes
 
 - Visibility defaults to **public**. Pass `--visibility unlisted` (and/or
   `--reply-visibility unlisted`) if you'd rather not fill followers' timelines.
-- If a run fails partway, the tool prints the posts that already went out;
-  re-running the same input within ~1h continues safely without duplicates.
-  Use `--force-new` to deliberately start a fresh thread from identical text.
+- If a run fails partway, the tool prints the posts that already went out and
+  records everything in a journal (`$XDG_STATE_HOME/mastodon-thread/`, or
+  `~/.local/state/mastodon-thread/`); re-run with `--execute --resume` to
+  continue the thread exactly where it stopped — the already-published posts
+  are skipped and the reply chain continues from the recorded ids, no matter
+  how much time has passed.
+- Re-running the same input plainly is guarded: an incomplete thread points
+  you at `--resume`, and a thread already completed within the last 24h points
+  you at `--force-new`. `--force-new` always starts a fresh thread.
+- Transient failures (HTTP 429 rate limits per `Retry-After`, 5xx, network
+  errors) are retried a few times automatically; the per-request
+  `Idempotency-Key` makes those retries duplicate-free.
 
 ## Tests
 
@@ -124,4 +152,6 @@ The counter width is accounted for up front, so a thread that grows past 9 posts
 python3 tests/test_split.py
 ```
 
-Offline unit tests for the splitter — no network or token required.
+Offline unit tests (`unittest`-based, so they also work under `python3 -O`)
+for the splitter, the character counting, the idempotency keys, and the run
+journal — no network or token required.

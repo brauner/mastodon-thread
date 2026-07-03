@@ -5,6 +5,16 @@ Reads text from a file (or stdin), splits it to fit the target instance's
 per-post character limit (auto-discovered from the instance), numbers each
 post "[n/m]", and publishes them as a chained reply thread under your account.
 
+Character counting is deliberately conservative: it mirrors how Mastodon
+counts (URLs cost a fixed width, remote-mention domains are free) but is
+tuned to never count *less* than the server, and a small safety margin
+(--margin) absorbs any residual drift when URLs or mentions are present.
+
+Every run that posts keeps a journal under $XDG_STATE_HOME/mastodon-thread,
+so an interrupted thread can be continued exactly where it stopped with
+--resume -- independent of the server's ~1h Idempotency-Key window, which is
+still sent with every request as a second line of defense.
+
 Works with any Mastodon instance. Dry-run is the default; pass --execute to
 actually post.
 
@@ -229,7 +239,7 @@ def split_sentences(paragraph, eff_limit, cpu):
 def greedy_split(text, eff_limit, cpu):
     """Split text into chunks each <= eff_limit, preferring paragraph, then
     sentence, then word boundaries, and only ever breaking inside a word when
-    a single token is itself larger than a whole post."""
+    a single token is itself larger than a post's usable space."""
     paras = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
     return _pack(paras, "\n\n", eff_limit, cpu,
                  finer=lambda p: split_sentences(p, eff_limit, cpu))
@@ -653,7 +663,8 @@ EPILOG = """\
 examples:
   mastodon-thread post.txt                 # preview the thread (dry-run)
   mastodon-thread --execute post.txt       # publish it
-  cat notes.md | mastodon-thread -e -y -    # pipe stdin, no confirmation
+  cat notes.md | mastodon-thread -e -      # pipe stdin (confirmation on the tty)
+  mastodon-thread --execute --resume post.txt   # continue an interrupted thread
   mastodon-thread --instance fosstodon.org --execute post.txt
   mastodon-thread --visibility unlisted --no-number -e post.txt
 
