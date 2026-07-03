@@ -71,6 +71,15 @@ def die(msg):
     sys.exit(1)
 
 
+# Server-supplied strings (error bodies, account names, URLs) are printed to
+# the terminal; strip control characters so a hostile response cannot inject
+# escape sequences. Newlines/tabs survive.
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+def safe(s):
+    return CONTROL_RE.sub("", str(s))
+
+
 # ── Character counting (conservative mirror of Mastodon's counter) ──────
 #
 # Mastodon counts a recognized URL as a fixed 23 chars and only the "@user"
@@ -800,7 +809,7 @@ def main(argv=None):
     remaining = len(posts) - (len(st["posted"]) if st else 0)
     if not args.yes:
         acct = verify_account(instance, token)
-        who = f" as @{acct}" if acct else ""
+        who = f" as @{safe(acct)}" if acct else ""
         answer = read_confirmation(
             f"\nPost {remaining} status(es) to {instance}{who}? [y/N] ")
         if answer is None:
@@ -836,7 +845,11 @@ def main(argv=None):
             try:
                 resp = post_status(instance, token, params, key)
             except urllib.error.HTTPError as e:
-                detail = e.read().decode("utf-8", "replace")
+                detail = ""
+                try:
+                    detail = safe(e.read().decode("utf-8", "replace"))[:400]
+                except OSError:
+                    pass
                 err(f"[{i}/{m}] HTTP {e.code} {e.reason}: {detail}")
                 if e.code in HTTP_HINTS:
                     warn(HTTP_HINTS[e.code].format(margin=args.margin + 7))
@@ -851,7 +864,7 @@ def main(argv=None):
                 report_partial(posted_urls)
                 die("thread incomplete")
             in_reply_to = str(resp["id"])
-            url = resp.get("url") or resp.get("uri") or f"(id {in_reply_to})"
+            url = safe(resp.get("url") or resp.get("uri") or f"(id {in_reply_to})")
             jposted[str(i)] = {"id": in_reply_to, "url": url}
             journal_write(jpath, st)
             posted_urls.append(url)
