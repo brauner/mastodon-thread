@@ -69,17 +69,42 @@ def die(msg):
     sys.exit(1)
 
 
-# ── Character counting (match how Mastodon counts) ──────────────────────
+# ── Character counting (conservative mirror of Mastodon's counter) ──────
+#
+# Mastodon counts a recognized URL as a fixed 23 chars and only the "@user"
+# part of a recognized remote mention. Perfect fidelity to every server
+# version and fork is unattainable, so both matchers are tuned to err toward
+# OVER-counting (a longer local count only splits earlier; an undercount gets
+# a post rejected by the server).
 
 URL_RE = re.compile(r"https?://\S+")
-# A remote mention "@user@domain" is counted by Mastodon as just "@user".
-MENTION_RE = re.compile(r"@(\w+)@[\w.-]+")
+# Punctuation Mastodon's (twitter-text based) extractor does not treat as
+# part of a trailing URL; it must be counted as literal text.
+_URL_TRAILING = ".,!?;:)]}>\"'"
+
+# Mastodon's mention regex, approximated: no mention when '@' directly
+# follows a word char, '/' or '=', ASCII-only username, and the domain must
+# be >= 2 chars and end in a word character (so a sentence-ending '.' stays
+# outside the match and keeps its cost).
+MENTION_RE = re.compile(
+    r"(?<![\w/=])@([A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)*)@[\w.-]+\w")
+
+
+def _sub_urls(text, chars_per_url):
+    def repl(m):
+        head = m.group(0)
+        url = head.rstrip(_URL_TRAILING)
+        scheme_end = head.find("//") + 2
+        if len(url) <= scheme_end:      # bare scheme: not a link, count as-is
+            return head
+        return "\x00" * chars_per_url + head[len(url):]
+    return URL_RE.sub(repl, text)
 
 
 def weighted_len(text, chars_per_url=DEFAULT_CHARS_PER_URL):
     """Length as Mastodon counts it: URLs cost a fixed width regardless of
     their real length, and the domain part of a remote mention is free."""
-    t = URL_RE.sub("\x00" * chars_per_url, text)
+    t = _sub_urls(text, chars_per_url)
     t = MENTION_RE.sub(r"@\1", t)
     return len(t)
 
