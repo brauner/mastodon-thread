@@ -349,6 +349,18 @@ class BadResponse(Exception):
     """A 2xx response that isn't usable (non-JSON body, missing fields)."""
 
 
+RETRY_STATUS = (429, 500, 502, 503, 504)
+MAX_TRIES = 4
+MAX_WAIT = 120          # never sit out a Retry-After longer than this
+
+HTTP_HINTS = {
+    401: "the access token was rejected; check --token / MASTODON_ACCESS_TOKEN / the config",
+    403: "the token lacks the write:statuses scope (or the account is restricted)",
+    422: "the server rejected the post as invalid -- if it is a character-count "
+         "disagreement, re-run with --force-new --margin {margin}",
+}
+
+
 def _request(url, method="GET", token=None, data=None, headers=None, timeout=30):
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("User-Agent", USER_AGENT)
@@ -369,20 +381,67 @@ def http_get_json(url, token=None, timeout=15):
     return _request(url, token=token, timeout=timeout)
 
 
+def _retry_after(e):
+    v = e.headers.get("Retry-After") if e.headers else None
+    if not v:
+        return None
+    try:
+        return max(0.0, float(v))
+    except ValueError:
+        return None     # HTTP-date form; fall back to backoff
+
+
 def post_status(instance, token, params, idempotency_key, timeout=30):
+    """POST one status. Transient failures (rate limit, 5xx, network,
+    unusable body) are retried a few times; the Idempotency-Key makes the
+    retry safe. Anything else propagates to the caller."""
     url = f"https://{instance}/api/v1/statuses"
     data = urllib.parse.urlencode(params).encode("utf-8")
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
         "Idempotency-Key": idempotency_key,
     }
-    resp = _request(url, method="POST", token=token, data=data,
-                    headers=headers, timeout=timeout)
-    if not resp.get("id"):
+    for attempt in range(1, MAX_TRIES + 1):
+        try:
+            resp = _request(url, method="POST", token=token, data=data,
+                            headers=headers, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            if e.code in RETRY_STATUS and attempt < MAX_TRIES:
+                wait = _retry_after(e)
+                if wait is None:
+                    wait = min(2 ** attempt, 30)
+                if wait > MAX_WAIT:
+                    warn(f"server asks for a {wait:.0f}s pause; giving up "
+                         f"(continue later with --resume)")
+                    raise
+                warn(f"HTTP {e.code} {e.reason}; retrying in {wait:.0f}s "
+                     f"({attempt}/{MAX_TRIES - 1})")
+                time.sleep(wait)
+                continue
+            raise
+        except (urllib.error.URLError, OSError) as e:
+            if attempt < MAX_TRIES:
+                wait = min(2 ** attempt, 30)
+                warn(f"network error ({e}); retrying in {wait}s "
+                     f"({attempt}/{MAX_TRIES - 1})")
+                time.sleep(wait)
+                continue
+            raise
+        except BadResponse as e:
+            if attempt < MAX_TRIES:
+                warn(f"{e}; retrying ({attempt}/{MAX_TRIES - 1})")
+                time.sleep(min(2 ** attempt, 30))
+                continue
+            raise
+        if resp.get("id"):
+            return resp
         # A "successful" post without an id must not silently unthread the
-        # rest of the thread.
+        # rest of the thread; a replayed retry returns the same status.
+        if attempt < MAX_TRIES:
+            warn(f"response lacks a status id; retrying ({attempt}/{MAX_TRIES - 1})")
+            time.sleep(min(2 ** attempt, 30))
+            continue
         raise BadResponse("server response lacks a status id")
-    return resp
 
 
 def discover_limits(instance, override_limit, verbose=False):
@@ -604,6 +663,8 @@ def main(argv=None):
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")
             err(f"[{i}/{len(posts)}] HTTP {e.code} {e.reason}: {detail}")
+            if e.code in HTTP_HINTS:
+                warn(HTTP_HINTS[e.code].format(margin=args.margin + 7))
             report_partial(posted)
             die("thread incomplete")
         except (urllib.error.URLError, OSError) as e:
