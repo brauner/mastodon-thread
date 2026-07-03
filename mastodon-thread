@@ -448,24 +448,32 @@ def discover_limits(instance, override_limit, verbose=False):
     """Return (max_characters, characters_reserved_per_url) for the instance.
 
     An explicit --limit skips the network entirely (offline override)."""
-    if override_limit:
-        return int(override_limit), DEFAULT_CHARS_PER_URL
+    if override_limit is not None:
+        return override_limit, DEFAULT_CHARS_PER_URL
     for ver in ("v2", "v1"):
         url = f"https://{instance}/api/{ver}/instance"
         try:
             data = http_get_json(url)
-            conf = data.get("configuration", {}).get("statuses", {})
-            maxc = conf.get("max_characters")
-            cpu = int(conf.get("characters_reserved_per_url", DEFAULT_CHARS_PER_URL))
-            if maxc:
-                return int(override_limit or maxc), cpu
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError,
-                ValueError, KeyError, BadResponse) as e:
+        except (urllib.error.URLError, OSError, BadResponse) as e:
             if verbose:
                 warn(f"{url}: {e}")
+            continue
+        conf = (data.get("configuration") or {}).get("statuses") or {}
+        try:
+            maxc = int(conf.get("max_characters"))
+        except (TypeError, ValueError):
+            maxc = 0
+        try:
+            cpu = int(conf.get("characters_reserved_per_url"))
+        except (TypeError, ValueError):
+            cpu = DEFAULT_CHARS_PER_URL
+        if maxc > 0:
+            return maxc, cpu
+        if verbose:
+            warn(f"{url}: no configuration.statuses.max_characters")
     warn(f"could not query {instance}; assuming limit "
-         f"{override_limit or DEFAULT_LIMIT}, {DEFAULT_CHARS_PER_URL} chars/URL")
-    return int(override_limit or DEFAULT_LIMIT), DEFAULT_CHARS_PER_URL
+         f"{DEFAULT_LIMIT}, {DEFAULT_CHARS_PER_URL} chars/URL")
+    return DEFAULT_LIMIT, DEFAULT_CHARS_PER_URL
 
 
 def verify_account(instance, token):
