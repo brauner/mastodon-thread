@@ -485,9 +485,12 @@ def verify_account(instance, token):
         return None
 
 
-def idempotency_key(instance, visibility, language, index, full_text, nonce=""):
+def idempotency_key(instance, visibility, language, index, body, nonce=""):
+    # Key the request we actually send (the body), not the input text: a
+    # changed --limit/--number-format then honestly posts anew instead of
+    # replaying stale statuses from the server's idempotency cache.
     payload = "\x1e".join(
-        [instance, visibility, language or "", str(index), full_text, nonce])
+        [instance, visibility, language or "", str(index), body, nonce])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -665,7 +668,7 @@ def main(argv=None):
             params["language"] = args.language
         if in_reply_to:
             params["in_reply_to_id"] = in_reply_to
-        key = idempotency_key(instance, vis, args.language, i, text, nonce)
+        key = idempotency_key(instance, vis, args.language, i, body, nonce)
         try:
             resp = post_status(instance, token, params, key)
         except urllib.error.HTTPError as e:
