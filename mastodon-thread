@@ -566,6 +566,24 @@ def read_input(path):
         die(f"cannot read {path}: {e}")
 
 
+def read_confirmation(prompt):
+    """Read the confirmation from the controlling terminal, so it works even
+    when stdin carried the input text. Returns None if no terminal exists."""
+    if sys.stdin is not None and sys.stdin.isatty():
+        try:
+            return input(prompt)
+        except EOFError:
+            return ""
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8", errors="replace") as tty:
+            tty.write(prompt)
+            tty.flush()
+            line = tty.readline()
+        return line.strip() if line else ""
+    except OSError:
+        return None
+
+
 def print_summary(instance, limit, cpu, root_vis, reply_vis, posts, full_text,
                   fmt, margin):
     mrg = active_margin(full_text, margin)
@@ -750,13 +768,14 @@ def main(argv=None):
             "create one).")
 
     remaining = len(posts) - (len(st["posted"]) if st else 0)
-    acct = verify_account(instance, token)
-    who = f" as @{acct}" if acct else ""
     if not args.yes:
-        try:
-            answer = input(f"\nPost {remaining} status(es) to {instance}{who}? [y/N] ")
-        except EOFError:
-            answer = ""
+        acct = verify_account(instance, token)
+        who = f" as @{acct}" if acct else ""
+        answer = read_confirmation(
+            f"\nPost {remaining} status(es) to {instance}{who}? [y/N] ")
+        if answer is None:
+            die("stdin is not a terminal and /dev/tty is unavailable; "
+                "pass --yes to confirm non-interactively")
         if answer.strip().lower() not in ("y", "yes"):
             die("aborted")
 
