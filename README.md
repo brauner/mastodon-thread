@@ -163,3 +163,7 @@ python3 tests/test_split.py
 Offline unit tests (`unittest`-based, so they also work under `python3 -O`)
 for the splitter, the character counting, the idempotency keys, and the run
 journal — no network or token required.
+
+## License
+
+[MIT](LICENSE).

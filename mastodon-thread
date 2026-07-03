@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """mastodon-thread: publish a block of text as a single numbered Mastodon thread.
 
 Reads text from a file (or stdin), splits it to fit the target instance's

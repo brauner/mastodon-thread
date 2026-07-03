@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Offline unit tests for mastodon-thread (no network).
 
 Run: python3 tests/test_split.py    (or: python3 -m unittest discover tests)
