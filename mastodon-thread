@@ -258,7 +258,10 @@ def split_text(text, limit, cpu, fmt, margin=DEFAULT_MARGIN):
 
     Numbering is suppressed if the whole text fits one post. The affix width
     depends on the post count, which depends on the width -- resolved with a
-    short fixed-point loop over the digit count."""
+    short fixed-point loop over the digit count.
+
+    Raises ValueError when the limit is too small for the numbering format.
+    """
     text = text.strip()
     if not text:
         return []
@@ -271,7 +274,8 @@ def split_text(text, limit, cpu, fmt, margin=DEFAULT_MARGIN):
         reserve = reserve_for_digits(fmt, digits)
         eff = limit - reserve - margin
         if eff < 1:
-            die(f"per-post limit {limit} is too small for the numbering format")
+            raise ValueError(
+                f"per-post limit {limit} is too small for the numbering format")
         bodies = greedy_split(text, eff, cpu)
         m = len(bodies)
         if len(str(m)) == digits:
@@ -529,7 +533,10 @@ def main(argv=None):
     instance = resolve_instance(args, cp)
     limit, cpu = discover_limits(instance, args.limit, args.verbose)
 
-    posts = split_text(text, limit, cpu, fmt, args.margin)
+    try:
+        posts = split_text(text, limit, cpu, fmt, args.margin)
+    except ValueError as e:
+        die(str(e))
     if not posts:
         die("nothing to post after splitting")
 
