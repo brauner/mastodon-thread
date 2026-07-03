@@ -28,6 +28,7 @@ VERSION = "1.0.0"
 DEFAULT_INSTANCE = "mastodon.social"
 DEFAULT_LIMIT = 500
 DEFAULT_CHARS_PER_URL = 23
+DEFAULT_MARGIN = 3
 USER_AGENT = f"mastodon-thread/{VERSION}"
 
 VISIBILITIES = ["public", "unlisted", "private", "direct"]
@@ -107,6 +108,15 @@ def weighted_len(text, chars_per_url=DEFAULT_CHARS_PER_URL):
     t = _sub_urls(text, chars_per_url)
     t = MENTION_RE.sub(r"@\1", t)
     return len(t)
+
+
+def active_margin(text, margin):
+    """The safety margin only guards against URL/mention counting drift;
+    plain text is counted exactly (or over-counted, which is safe), so it
+    gets the full limit."""
+    if margin and (URL_RE.search(text) or MENTION_RE.search(text)):
+        return margin
+    return 0
 
 
 def has_oversized_token(text, eff_limit, cpu):
@@ -206,7 +216,7 @@ def reserve_for_digits(fmt, digits):
     return 0
 
 
-def split_text(text, limit, cpu, fmt):
+def split_text(text, limit, cpu, fmt, margin=DEFAULT_MARGIN):
     """Split text into numbered posts, each within `limit` weighted chars.
 
     Numbering is suppressed if the whole text fits one post. The affix width
@@ -215,13 +225,14 @@ def split_text(text, limit, cpu, fmt):
     text = text.strip()
     if not text:
         return []
-    if weighted_len(text, cpu) <= limit:
+    margin = active_margin(text, margin)
+    if weighted_len(text, cpu) <= limit - margin:
         return [text]
 
     digits = 1
     for _ in range(8):  # converges in 1-2 steps; capped for safety
         reserve = reserve_for_digits(fmt, digits)
-        eff = limit - reserve
+        eff = limit - reserve - margin
         if eff < 1:
             die(f"per-post limit {limit} is too small for the numbering format")
         bodies = greedy_split(text, eff, cpu)
@@ -362,10 +373,13 @@ def read_input(path):
         die(f"cannot read {path}: {e}")
 
 
-def print_summary(instance, limit, cpu, root_vis, reply_vis, posts, full_text, fmt):
+def print_summary(instance, limit, cpu, root_vis, reply_vis, posts, full_text,
+                  fmt, margin):
+    mrg = active_margin(full_text, margin)
     info("\nmastodon-thread")
     print(f"  instance   {instance}")
-    print(f"  limit      {limit} chars/post (URLs count as {cpu})")
+    extra = f", safety margin {mrg}" if mrg else ""
+    print(f"  limit      {limit} chars/post (URLs count as {cpu}{extra})")
     if root_vis == reply_vis:
         print(f"  visibility {root_vis}")
     else:
@@ -383,7 +397,7 @@ def print_summary(instance, limit, cpu, root_vis, reply_vis, posts, full_text, f
             warn(f"post {i} exceeds the limit by {n - limit} chars")
 
     digits = len(str(m))
-    eff = limit - (reserve_for_digits(fmt, digits) if (fmt and m > 1) else 0)
+    eff = limit - mrg - (reserve_for_digits(fmt, digits) if (fmt and m > 1) else 0)
     if has_oversized_token(full_text, eff, cpu):
         warn("a very long unbreakable token was hard-split across posts")
 
@@ -416,6 +430,13 @@ setup:
 """
 
 
+def _nonneg_int(s):
+    v = int(s)
+    if v < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return v
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         prog="mastodon-thread",
@@ -444,6 +465,10 @@ def parse_args(argv=None):
                    help="numbering style (default: prefix-bracket)")
     p.add_argument("--limit", type=int,
                    help="override the per-post character limit")
+    p.add_argument("--margin", type=_nonneg_int, default=DEFAULT_MARGIN,
+                   help="safety chars reserved per post against server-side "
+                        "count drift; only applied when the text contains "
+                        "URLs or mentions (default: %(default)s)")
     p.add_argument("--delay", type=float, default=0.0,
                    help="seconds to wait between posts (default: 0)")
     p.add_argument("--force-new", dest="force_new", action="store_true",
@@ -467,7 +492,7 @@ def main(argv=None):
     instance = resolve_instance(args, cp)
     limit, cpu = discover_limits(instance, args.limit, args.verbose)
 
-    posts = split_text(text, limit, cpu, fmt)
+    posts = split_text(text, limit, cpu, fmt, args.margin)
     if not posts:
         die("nothing to post after splitting")
     for i, p in enumerate(posts, start=1):
@@ -477,7 +502,8 @@ def main(argv=None):
 
     root_vis = args.visibility
     reply_vis = args.reply_visibility or args.visibility
-    print_summary(instance, limit, cpu, root_vis, reply_vis, posts, text, fmt)
+    print_summary(instance, limit, cpu, root_vis, reply_vis, posts, text,
+                  fmt, args.margin)
 
     if not args.execute:
         print(f"\n{C.DIM}Dry run -- nothing posted. "
