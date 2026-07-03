@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -154,16 +155,52 @@ def _pack(units, joiner, eff_limit, cpu, finer):
     return chunks
 
 
-def split_hard(token, eff_limit, cpu):
-    """Last resort: break a single oversized token at character boundaries."""
-    pieces, cur = [], ""
+_ZWJ = "‍"
+
+def _is_regional_indicator(ch):
+    return 0x1F1E6 <= ord(ch) <= 0x1F1FF
+
+def _joins_cluster(prev, ch):
+    """True if ch continues the grapheme-ish cluster in `prev` (combining
+    marks, ZWJ sequences, variation selectors, skin tones, flag pairs)."""
+    if unicodedata.combining(ch):
+        return True
+    if ch == _ZWJ or prev[-1] == _ZWJ:
+        return True
+    if 0xFE00 <= ord(ch) <= 0xFE0F:                     # variation selector
+        return True
+    if 0x1F3FB <= ord(ch) <= 0x1F3FF:                   # skin-tone modifier
+        return True
+    if _is_regional_indicator(ch):                      # pair up flag halves
+        return sum(_is_regional_indicator(c) for c in prev) % 2 == 1
+    return False
+
+
+def _clusters(token):
+    cur = ""
     for ch in token:
-        if weighted_len(cur + ch, cpu) <= eff_limit:
+        if cur and _joins_cluster(cur, ch):
             cur += ch
         else:
             if cur:
-                pieces.append(cur)
+                yield cur
             cur = ch
+    if cur:
+        yield cur
+
+
+def split_hard(token, eff_limit, cpu):
+    """Last resort: break a single oversized token, but never inside a
+    grapheme cluster (a cluster wider than eff_limit is emitted whole; the
+    safety margin covers that corner)."""
+    pieces, cur = [], ""
+    for cl in _clusters(token):
+        if weighted_len(cur + cl, cpu) <= eff_limit:
+            cur += cl
+        else:
+            if cur:
+                pieces.append(cur)
+            cur = cl
     if cur:
         pieces.append(cur)
     return pieces or [token]
