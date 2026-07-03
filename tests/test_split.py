@@ -259,6 +259,126 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
 
+WRAPPED = """\
+So, I have built a tool for you to make your posting easier. Maybe this
+will allow you to just write longer blogposts and then use this tool to
+publish them on mastodon as a thread. The repository is at
+https://github.com/brauner/mastodon-thread try it out next time.
+
+It is as simple as:
+
+    mastodon-thread --execute text-file
+
+I've done it just now.
+
+Cheers,
+Christian
+"""
+
+
+class UnfillTests(unittest.TestCase):
+
+    def test_wrapped_announcement_reflows(self):
+        out, fill = mt.unfill(WRAPPED)
+        self.assertIsNotNone(fill)
+        paras = out.split("\n\n")
+        self.assertNotIn("\n", paras[0], "wrapped paragraph must become one line")
+        self.assertIn("thread. The repository is at https://", paras[0])
+
+    def test_indented_block_is_verbatim(self):
+        out, _ = mt.unfill(WRAPPED)
+        self.assertIn("\n    mastodon-thread --execute text-file\n", out)
+
+    def test_signoff_break_kept(self):
+        out, _ = mt.unfill(WRAPPED)
+        self.assertIn("Cheers,\nChristian", out,
+                      "a short deliberate break must survive")
+
+    def test_list_items_kept_but_item_wrap_joined(self):
+        text = ("Here is what changed in this release, summarized as a list for\n"
+                "easier reading and quick skimming by busy people:\n"
+                "\n"
+                "- the first feature is described here and its text happens to\n"
+                "  wrap onto a second line\n"
+                "- short item\n"
+                "- another item\n")
+        out, fill = mt.unfill(text)
+        self.assertIsNotNone(fill)
+        self.assertIn("happens to wrap onto a second line\n- short item", out)
+        self.assertIn("\n- another item", out)
+
+    def test_fenced_block_untouched(self):
+        text = ("Some intro text that is wrapped right here at the fill column,\n"
+                "yes really wrapped hard by the editor doing its usual thing:\n"
+                "\n"
+                "```\n"
+                "code line that looks like prose but must stay exactly put here\n"
+                "second code line\n"
+                "```\n")
+        out, _ = mt.unfill(text)
+        self.assertIn("```\ncode line that looks like prose but must stay "
+                      "exactly put here\nsecond code line\n```", out)
+
+    def test_quote_and_header_untouched(self):
+        text = ("> quoted line one stays broken exactly where the quoting put\n"
+                "> quoted line two\n"
+                "\n"
+                "# A header line\n")
+        self.assertEqual(mt.unfill(text), (text, None))
+
+    def test_poem_untouched(self):
+        poem = "Roses are red,\nViolets are blue,\nSugar is sweet,\nAnd so are you.\n"
+        self.assertEqual(mt.unfill(poem), (poem, None))
+
+    def test_already_flowed_untouched(self):
+        text = ("This paragraph is already one long line without any hard "
+                "wrapping at all, the way modern editors write it out.\n\n"
+                "Another such paragraph, equally long and equally unwrapped, "
+                "which must pass through completely unchanged.\n")
+        self.assertEqual(mt.unfill(text), (text, None))
+
+    def test_never_mode_is_noop(self):
+        self.assertEqual(mt.unfill(WRAPPED, "never"), (WRAPPED, None))
+
+    def test_always_mode_overrides_auto(self):
+        # Widths are not clustered, so auto declines; --unfill still joins
+        # exactly the one break the fill test says was forced.
+        text = ("word word word word word word word word word word word word "
+                "wend\n"
+                "tail continues here\n"
+                "short line here\n"
+                "another short\n"
+                "third short\n")
+        self.assertEqual(mt.unfill(text), (text, None))
+        out, _ = mt.unfill(text, "always")
+        self.assertIn("wend tail continues here\n", out)
+        self.assertIn("here\nshort line here", out)
+
+    def test_idempotent_on_fixtures(self):
+        once, _ = mt.unfill(WRAPPED)
+        twice, _ = mt.unfill(once)
+        self.assertEqual(once, twice)
+
+
+class LineSplitTests(unittest.TestCase):
+
+    def test_oversized_list_splits_between_items(self):
+        text = "\n".join(f"- item number {i} sits right here" for i in range(12))
+        posts = mt.split_text(text, 70, 23, None)
+        self.assertGreater(len(posts), 1)
+        for p in posts:
+            self.assertLessEqual(mt.weighted_len(p, 23), 70)
+            for line in p.split("\n"):
+                self.assertTrue(line.startswith("- item"),
+                                f"item severed mid-line: {line!r}")
+        self.assertEqual("\n".join(posts), text)
+
+    def test_kept_newlines_survive_within_a_post(self):
+        text = "- one\n- two\n- three"
+        posts = mt.split_text(text, 500, 23, None)
+        self.assertEqual(posts, [text])
+
+
 class RegexEdgeTests(unittest.TestCase):
 
     def test_split_invariant_fuzz(self):
