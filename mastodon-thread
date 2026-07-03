@@ -557,13 +557,19 @@ def _ts(t):
 # ── I/O helpers ─────────────────────────────────────────────────────────
 
 def read_input(path):
-    if path is None or path == "-":
-        return sys.stdin.read()
+    name = "stdin" if path in (None, "-") else path
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read()
+        if path in (None, "-"):
+            data = sys.stdin.buffer.read()
+        else:
+            with open(path, "rb") as f:
+                data = f.read()
     except OSError as e:
-        die(f"cannot read {path}: {e}")
+        die(f"cannot read {name}: {e}")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        die(f"{name} is not valid UTF-8: {e}")
 
 
 def read_confirmation(prompt):
@@ -640,8 +646,22 @@ setup:
 """
 
 
+def _positive_int(s):
+    v = int(s)
+    if v < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return v
+
+
 def _nonneg_int(s):
     v = int(s)
+    if v < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return v
+
+
+def _nonneg_float(s):
+    v = float(s)
     if v < 0:
         raise argparse.ArgumentTypeError("must be >= 0")
     return v
@@ -673,13 +693,13 @@ def parse_args(argv=None):
     p.add_argument("--number-format", dest="number_format",
                    choices=NUMBER_FORMATS, default="prefix-bracket",
                    help="numbering style (default: prefix-bracket)")
-    p.add_argument("--limit", type=int,
-                   help="override the per-post character limit")
+    p.add_argument("--limit", type=_positive_int,
+                   help="override the per-post character limit (skips discovery)")
     p.add_argument("--margin", type=_nonneg_int, default=DEFAULT_MARGIN,
                    help="safety chars reserved per post against server-side "
                         "count drift; only applied when the text contains "
                         "URLs or mentions (default: %(default)s)")
-    p.add_argument("--delay", type=float, default=0.0,
+    p.add_argument("--delay", type=_nonneg_float, default=0.0,
                    help="seconds to wait between posts (default: 0)")
     p.add_argument("--resume", action="store_true",
                    help="continue the newest incomplete thread for this input")
