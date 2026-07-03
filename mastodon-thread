@@ -236,13 +236,22 @@ def split_sentences(paragraph, eff_limit, cpu):
                  finer=lambda s: split_words(s, eff_limit, cpu))
 
 
+def split_lines(paragraph, eff_limit, cpu):
+    """Newlines inside a paragraph are intentional (list items, deliberate
+    breaks); prefer splitting there, and keep them verbatim when lines are
+    packed together."""
+    return _pack(paragraph.split("\n"), "\n", eff_limit, cpu,
+                 finer=lambda l: split_sentences(l, eff_limit, cpu))
+
+
 def greedy_split(text, eff_limit, cpu):
     """Split text into chunks each <= eff_limit, preferring paragraph, then
-    sentence, then word boundaries, and only ever breaking inside a word when
-    a single token is itself larger than a post's usable space."""
+    kept-line, then sentence, then word boundaries, and only ever breaking
+    inside a word when a single token is itself larger than a post's usable
+    space."""
     paras = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
     return _pack(paras, "\n\n", eff_limit, cpu,
-                 finer=lambda p: split_sentences(p, eff_limit, cpu))
+                 finer=lambda p: split_lines(p, eff_limit, cpu))
 
 
 # ── Numbering ───────────────────────────────────────────────────────────
