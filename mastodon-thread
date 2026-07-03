@@ -145,6 +145,107 @@ def has_oversized_token(text, eff_limit, cpu):
     return any(weighted_len(w, cpu) > eff_limit for w in text.split())
 
 
+# ── Unfilling (reflow hard-wrapped input) ───────────────────────────────
+#
+# Text written in a fill-column editor (fmt, gq, M-q) carries soft line
+# breaks that Mastodon renders literally. A fill break is detectable: the
+# next word would not have fit on the line. Reflow exactly those breaks and
+# keep everything that looks intentional: blank lines, list items, quotes,
+# headers, tables, horizontal rules, indented or fenced blocks, and short
+# lines whose break was not forced.
+
+UNFILL_MIN_COL = 30       # below this no sane fill column exists
+UNFILL_MAX_COL = 100      # longer lines are unwrapped outliers (URLs, ...)
+
+_LIST_RE = re.compile(
+    r"^\s{0,3}(?:[-*+•]\s+|\d{1,3}[.)]\s+|\(\d{1,3}\)\s+|\(?[a-zA-Z]\)\s+)")
+_QUOTE_RE = re.compile(r"^\s{0,3}>")
+_HEADER_RE = re.compile(r"^\s{0,3}#{1,6}\s")
+_TABLE_RE = re.compile(r"^\s{0,3}\|")
+_HR_RE = re.compile(r"^\s{0,3}(?:[-*_=]\s*){3,}$")
+_FENCE_RE = re.compile(r"^\s{0,3}(?:```|~~~)")
+
+_BLANK, _VERBATIM, _ITEM, _PROSE = range(4)
+
+
+def _classify_lines(lines):
+    kinds = []
+    in_fence = False
+    for ln in lines:
+        if _FENCE_RE.match(ln):
+            in_fence = not in_fence
+            kinds.append(_VERBATIM)
+        elif in_fence:
+            kinds.append(_VERBATIM)
+        elif not ln.strip():
+            kinds.append(_BLANK)
+        elif ln.startswith(("\t", "    ")):
+            kinds.append(_VERBATIM)
+        elif (_QUOTE_RE.match(ln) or _HEADER_RE.match(ln)
+              or _TABLE_RE.match(ln) or _HR_RE.match(ln)):
+            kinds.append(_VERBATIM)
+        elif _LIST_RE.match(ln):
+            kinds.append(_ITEM)
+        else:
+            kinds.append(_PROSE)
+    return kinds
+
+
+def _first_word(line):
+    parts = line.split(None, 1)
+    return parts[0] if parts else ""
+
+
+def unfill(text, mode="auto"):
+    """Reflow hard-wrapped prose: join a line with the next when the break
+    was forced by a fill column (the next word would not have fit there).
+
+    mode "auto" reflows only when the input as a whole looks hard-wrapped,
+    "always" applies the per-break test unconditionally, "never" is a no-op.
+    Returns (text, fill_column); fill_column is None when nothing changed.
+    """
+    if mode == "never":
+        return text, None
+    lines = text.split("\n")
+    kinds = _classify_lines(lines)
+    # A break is joinable when prose (or a list item's own text) continues
+    # in a plain prose line; structure always keeps its break.
+    cands = [i for i in range(len(lines) - 1)
+             if kinds[i] in (_ITEM, _PROSE) and kinds[i + 1] == _PROSE]
+    if not cands:
+        return text, None
+    widths = sorted(len(lines[i].rstrip()) for i in cands
+                    if len(lines[i].split()) >= 2
+                    and len(lines[i].rstrip()) <= UNFILL_MAX_COL)
+    fill = widths[-1] if widths else 0
+    if fill < UNFILL_MIN_COL:
+        if mode != "always":
+            return text, None
+        fill = 79               # no detectable column; assume a terminal
+    forced = {i for i in cands
+              if len(lines[i].rstrip()) + 1 + len(_first_word(lines[i + 1])) > fill}
+    if mode == "auto":
+        # Only reflow when the document as a whole looks fill-wrapped:
+        # most breaks forced, widths clustered near the fill column.
+        if len(forced) < len(cands) / 2 or widths[len(widths) // 2] < 0.8 * fill:
+            return text, None
+    if not forced:
+        return text, None
+    out, i = [], 0
+    while i < len(lines):
+        if kinds[i] in (_VERBATIM, _BLANK):
+            out.append(lines[i])
+            i += 1
+            continue
+        cur = lines[i].rstrip()
+        while i in forced:
+            cur = cur + " " + lines[i + 1].strip()
+            i += 1
+        out.append(cur)
+        i += 1
+    return "\n".join(out), fill
+
+
 # ── Splitting (auto only; never breaks a word unless a token is too big) ─
 
 def _pack(units, joiner, eff_limit, cpu, finer):
@@ -629,12 +730,15 @@ def read_confirmation(prompt):
 
 
 def print_summary(instance, limit, cpu, root_vis, reply_vis, posts, full_text,
-                  fmt, margin):
+                  fmt, margin, fillcol=None):
     mrg = active_margin(full_text, margin)
     info("\nmastodon-thread")
     print(f"  instance   {instance}")
     extra = f", safety margin {mrg}" if mrg else ""
     print(f"  limit      {limit} chars/post (URLs count as {cpu}{extra})")
+    if fillcol:
+        print(f"  reflow     joined lines hard-wrapped at column {fillcol} "
+              f"(--no-unfill keeps them)")
     if root_vis == reply_vis:
         print(f"  visibility {root_vis}")
     else:
@@ -732,6 +836,13 @@ def parse_args(argv=None):
     p.add_argument("--number-format", dest="number_format",
                    choices=NUMBER_FORMATS, default="prefix-bracket",
                    help="numbering style (default: prefix-bracket)")
+    p.add_argument("--unfill", dest="unfill", action="store_const",
+                   const="always", default="auto",
+                   help="reflow hard-wrapped input even when auto-detection "
+                        "is unsure (default: auto-detect)")
+    p.add_argument("--no-unfill", dest="unfill", action="store_const",
+                   const="never",
+                   help="keep the input's line breaks exactly as written")
     p.add_argument("--limit", type=_positive_int,
                    help="override the per-post character limit (skips discovery)")
     p.add_argument("--margin", type=_nonneg_int, default=DEFAULT_MARGIN,
@@ -761,9 +872,10 @@ def main(argv=None):
     args = parse_args(argv)
     fmt = None if args.no_number else args.number_format
 
-    text = read_input(args.file)
-    if not text.strip():
+    raw = read_input(args.file)
+    if not raw.strip():
         die("no input text (file empty or nothing on stdin)")
+    text, fillcol = unfill(raw, args.unfill)
 
     cp, _ = load_config()
     instance = resolve_instance(args, cp)
@@ -783,7 +895,9 @@ def main(argv=None):
     nonce = ""
     if args.execute:
         sdir = state_dir()
-        ikey = input_key(instance, root_vis, reply_vis, args.language, text)
+        # Key on the raw input so --resume finds the journal regardless of
+        # how (or whether) the current invocation would reflow it.
+        ikey = input_key(instance, root_vis, reply_vis, args.language, raw)
         journals = journal_scan(sdir, ikey)
         incomplete = [(p, s) for p, s in journals if not s.get("completed")]
         if args.resume:
@@ -813,7 +927,7 @@ def main(argv=None):
             nonce = str(time.time())
 
     print_summary(instance, limit, cpu, root_vis, reply_vis, posts, text,
-                  fmt, args.margin)
+                  fmt, args.margin, fillcol)
 
     if not args.execute:
         print(f"\n{C.DIM}Dry run -- nothing posted. "
