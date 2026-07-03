@@ -495,10 +495,6 @@ def main(argv=None):
     posts = split_text(text, limit, cpu, fmt, args.margin)
     if not posts:
         die("nothing to post after splitting")
-    for i, p in enumerate(posts, start=1):
-        if weighted_len(p, cpu) > limit:
-            warn(f"post {i} is {weighted_len(p, cpu)} chars, over the "
-                 f"{limit} limit; the server may reject it")
 
     root_vis = args.visibility
     reply_vis = args.reply_visibility or args.visibility
