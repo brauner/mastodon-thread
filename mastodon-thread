@@ -46,6 +46,7 @@ DEFAULT_INSTANCE = "mastodon.social"
 DEFAULT_LIMIT = 500
 DEFAULT_CHARS_PER_URL = 23
 DEFAULT_MARGIN = 3
+DEFAULT_DELAY = 5.0
 USER_AGENT = f"mastodon-thread/{VERSION}"
 
 VISIBILITIES = ["public", "unlisted", "private", "direct"]
@@ -736,7 +737,7 @@ def read_confirmation(prompt):
 
 
 def print_summary(instance, limit, cpu, root_vis, reply_vis, posts, full_text,
-                  fmt, margin, fillcol=None):
+                  fmt, margin, fillcol=None, delay=0.0):
     mrg = active_margin(full_text, margin)
     info("\nmastodon-thread")
     print(f"  instance   {instance}")
@@ -751,6 +752,10 @@ def print_summary(instance, limit, cpu, root_vis, reply_vis, posts, full_text,
         print(f"  visibility {root_vis} (root) / {reply_vis} (replies)")
     print(f"  numbering  {'off' if fmt is None else fmt}")
     print(f"  posts      {len(posts)}")
+    if delay > 0 and len(posts) > 1:
+        print(f"  pacing     {delay:g}s between posts, "
+              f"+{(len(posts) - 1) * delay:g}s total "
+              f"(keeps remote timelines in order; --delay 0 disables)")
 
     m = len(posts)
     for i, p in enumerate(posts, start=1):
@@ -855,8 +860,10 @@ def parse_args(argv=None):
                    help="safety chars reserved per post against server-side "
                         "count drift; only applied when the text contains "
                         "URLs or mentions (default: %(default)s)")
-    p.add_argument("--delay", type=_nonneg_float, default=0.0,
-                   help="seconds to wait between posts (default: 0)")
+    p.add_argument("--delay", type=_nonneg_float, default=DEFAULT_DELAY,
+                   help="seconds to pause between posts so remote instances "
+                        "keep the thread in order (default: %(default)g; "
+                        "0 disables pacing)")
     p.add_argument("--resume", action="store_true",
                    help="continue the newest incomplete thread for this input")
     p.add_argument("--force-new", dest="force_new", action="store_true",
@@ -933,7 +940,7 @@ def main(argv=None):
             nonce = str(time.time())
 
     print_summary(instance, limit, cpu, root_vis, reply_vis, posts, text,
-                  fmt, args.margin, fillcol)
+                  fmt, args.margin, fillcol, delay=args.delay)
 
     if not args.execute:
         print(f"\n{C.DIM}Dry run -- nothing posted. "
