@@ -33,6 +33,10 @@ Python 3, standard library only — no dependencies.
   hours or days later. Each post also carries an `Idempotency-Key` as a second
   line of defense, and rate limits (HTTP 429) are retried automatically per
   `Retry-After`.
+- **Stays in order for remote followers.** Consecutive posts are paced a few
+  seconds apart (`--delay`, default 5). Posts created within the same second
+  show up in *random* order on other instances — never on your own, which is
+  why it's easy to miss (see [Notes](#notes)). `--delay 0` disables pacing.
 
 ## Setup
 
@@ -121,7 +125,7 @@ Input must be UTF-8 (file or stdin).
 | `--no-unfill` | Keep the input's line breaks exactly as written. |
 | `--limit N` | Override the per-post character limit (skips discovery). |
 | `--margin N` | Safety chars reserved per post against server-side count drift; only applied when the text contains URLs or mentions (default: 3). |
-| `--delay S` | Seconds to wait between posts. |
+| `--delay S` | Seconds between posts (default: 5; `0` disables). Keeps the thread in order for followers on other instances — see [Notes](#notes). |
 | `--resume` | Continue the newest incomplete thread for this same input. |
 | `--force-new` | Post again even if an identical thread was already posted or left incomplete. |
 
@@ -139,6 +143,20 @@ so a thread that grows past 9 posts (two-digit counters) still fits.
 
 ## Notes
 
+- Threads posted in rapid succession appear **out of order for followers on
+  other instances** — never on your own, so the author doesn't notice. Two
+  things go wrong when posts are created sub-second apart. First, a receiving
+  Mastodon instance orders its timelines by an ID it re-derives from the
+  post's `published` timestamp **truncated to whole seconds plus random
+  milliseconds** (`Mastodon::Snowflake.id_at`), so posts sharing a second land
+  in random relative order on every remote instance. Second, federation
+  deliveries are parallel jobs on both the sending and receiving side, so
+  near-simultaneous posts can also simply *arrive* reversed — which is the
+  order live streaming views and most non-Mastodon servers show. The default
+  `--delay 5` puts consecutive timestamps in distinct seconds (fixing the
+  first) with headroom for in-order arrival (mitigating the second). The reply
+  chain itself is never affected: opening any post of the thread always shows
+  the right order.
 - Visibility defaults to **public**. Pass `--visibility unlisted` (and/or
   `--reply-visibility unlisted`) if you'd rather not fill followers' timelines.
 - If a run fails partway, the tool prints the posts that already went out and

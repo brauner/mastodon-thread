@@ -21,6 +21,12 @@ so an interrupted thread can be continued exactly where it stopped with
 --resume -- independent of the server's ~1h Idempotency-Key window, which is
 still sent with every request as a second line of defense.
 
+Consecutive posts are paced a few seconds apart (--delay; 0 disables):
+remote instances re-derive a federated post's timeline position from its
+timestamp truncated to whole seconds, so a thread fired at full speed shows
+up shuffled for followers on other instances -- never on the origin
+instance, which is why the author doesn't see it.
+
 Works with any Mastodon instance. Dry-run is the default; pass --execute to
 actually post.
 
