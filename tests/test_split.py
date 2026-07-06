@@ -8,8 +8,10 @@ unittest assertions are ordinary method calls, so unlike bare `assert`
 statements the suite is not silently stripped by `python3 -O`.
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import os
 import tempfile
 import time
@@ -202,6 +204,29 @@ class KeyTests(unittest.TestCase):
         a = mt.idempotency_key("i", "public", "en", 2, "body", "")
         b = mt.idempotency_key("i", "public", "en", 2, "body", "")
         self.assertEqual(a, b)
+
+
+class PacingTests(unittest.TestCase):
+    """The inter-post delay defaults on: remote instances place a federated
+    post in their timelines by its timestamp truncated to whole seconds (plus
+    random milliseconds), so same-second posts arrive shuffled for remote
+    followers."""
+
+    def test_delay_defaults_to_pacing(self):
+        args = mt.parse_args(["some-file.txt"])
+        self.assertEqual(args.delay, mt.DEFAULT_DELAY)
+        self.assertGreaterEqual(
+            mt.DEFAULT_DELAY, 1.0,
+            "pacing below 1s cannot guarantee consecutive posts distinct "
+            "whole-second timestamps")
+
+    def test_delay_zero_disables_pacing(self):
+        self.assertEqual(mt.parse_args(["--delay", "0", "f"]).delay, 0.0)
+
+    def test_negative_delay_rejected(self):
+        with self.assertRaises(SystemExit), \
+             contextlib.redirect_stderr(io.StringIO()):
+            mt.parse_args(["--delay", "-1", "f"])
 
 
 class JournalTests(unittest.TestCase):
